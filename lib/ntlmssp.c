@@ -382,8 +382,15 @@ ntlm_decode_challenge_message(struct smb2_context *smb2, struct auth_data *auth_
 
                 if (inlen > 0 && inlen < len && (outoff + inlen) < alloc_len) {
                         /* back annotate target info field offset */
+#ifdef PS3_PPU_PLATFORM
+                        /* The field is 32-bit.  htole16() only swaps the low
+                         * 16 bits, which is wrong on big-endian PS3. */
+                        u32 = htole32(outoff);
+                        memcpy(&auth_data->ntlm_buf[44], &u32, 4);
+#else
                         u32 = htole16(outoff);
                         memcpy(&auth_data->ntlm_buf[44], &u32, 4);
+#endif
 
                         /* transcode target info fields, appending our target-name */
                         while (inlen > 0) {
@@ -619,6 +626,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
         struct smb2_timeval tv _U_;
         char *server_name_buf;
         uint32_t server_name_len;
+        uint32_t server_name_maxlen;
         uint32_t u32;
         uint32_t server_neg_flags;
         unsigned char key_exch[SMB2_KEY_SIZE];
@@ -649,11 +657,13 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
          */
         if (NTOWFv2(auth_data->user, auth_data->password,
                     auth_data->domain, ResponseKeyNT) < 0) {
+                smb2_set_error(smb2, "auth: cannot hash password (NTOWFv2)");
                 goto finished;
         }
 
-        /* Must have at least enough bytes for server name offset */
-        if (auth_data->ntlm_len < 47) {
+        /* The target-info offset is at bytes 44..47, so require 48 bytes. */
+        if (auth_data->ntlm_len < 48) {
+                smb2_set_error(smb2, "auth: challenge too short (%d bytes)", auth_data->ntlm_len);
                 goto finished;
         }
         /* get the server neg flags */
@@ -662,13 +672,18 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
 
         memcpy(&u32, &auth_data->ntlm_buf[40], 4);
         u32 = le32toh(u32);
-        server_name_len = u32 >> 16;
+        /* TargetInfoLen, not TargetInfoMaxLen */
+        server_name_len = u32 & 0xffff;
+        server_name_maxlen = u32 >> 16;
 
         memcpy(&u32, &auth_data->ntlm_buf[44], 4);
         u32 = le32toh(u32);
         /* Server name must fit in the buffer */
         if (u32 >= auth_data->ntlm_len ||
             (u32 + server_name_len) > auth_data->ntlm_len) {
+                smb2_set_error(smb2, "auth: target info out of range (off=%u len=%u maxlen=%u total=%d)",
+                               u32, server_name_len,
+                               server_name_maxlen, auth_data->ntlm_len);
                 goto finished;
         }
 
@@ -681,6 +696,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
                         auth_data->client_challenge, 8,
                         (uint8_t*)server_challenge,
                         (uint8_t*)server_name_buf, server_name_len) < 0) {
+                smb2_set_error(smb2, "auth: cannot build NTLMv2 response");
                 return -1;
         }
 
@@ -738,6 +754,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
         if (!anonymous && auth_data->domain) {
                 utf16_domain = smb2_utf8_to_utf16(auth_data->domain);
                 if (utf16_domain == NULL) {
+                        smb2_set_error(smb2, "auth: cannot encode domain");
                         goto finished;
                 }
                 u32 = utf16_domain->len * 2;
@@ -755,6 +772,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
         if (!anonymous) {
                 utf16_user = smb2_utf8_to_utf16(auth_data->user);
                 if (utf16_user == NULL) {
+                        smb2_set_error(smb2, "auth: cannot encode user");
                         goto finished;
                 }
                 u32 = utf16_user->len * 2;
@@ -1001,8 +1019,13 @@ encode_ntlm_challenge(struct smb2_context *smb2, struct auth_data *auth_data)
         u16 = htole16(auth_data->len - target_info_pos);
         memcpy(&auth_data->buf[40], &u16, 2);
         memcpy(&auth_data->buf[42], &u16, 2);
+#ifdef PS3_PPU_PLATFORM
+        u32 = htole32(target_info_pos);
+        memcpy(&auth_data->buf[44], &u32, 4);
+#else
         u16 = htole16(target_info_pos);
         memcpy(&auth_data->buf[44], &u16, 2);
+#endif
 
         ret = 0;
 finished:
@@ -1127,7 +1150,11 @@ ntlmssp_generate_blob(struct smb2_server *server, struct smb2_context *smb2, tim
                                 }
                                 if (encode_ntlm_auth(smb2, t, auth_data,
                                                      (char *)&auth_data->ntlm_buf[24]) < 0) {
-                                        smb2_set_error(smb2, "can not encode auth data");
+                                        /* keep a specific error set by encode_ntlm_auth */
+                                        const char *err = smb2_get_error(smb2);
+                                        if (err == NULL || err[0] == '\0') {
+                                                smb2_set_error(smb2, "can not encode auth data");
+                                        }
                                         return -1;
                                 }
                                 if (auth_data->spnego_wrap) {
